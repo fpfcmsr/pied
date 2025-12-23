@@ -1,0 +1,131 @@
+name: Build Pied (Linux & Flatpak)
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04 
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 1. Install System Dependencies
+      # Mapped from your Dockerfile
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang cmake ninja-build pkg-config libgtk-3-dev \
+            liblzma-dev libspeechd-dev speech-dispatcher \
+            libgstreamer-plugins-base1.0-dev libgstreamer1.0-dev \
+            flatpak flatpak-builder curl unzip xz-utils zip psmisc
+
+      # 2. Install Flutter
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      # 3. Configure Flutter
+      - name: Enable Linux Desktop
+        run: |
+          flutter config --enable-linux-desktop
+
+      # 4. Get Dependencies & Build Binary
+      - name: Flutter Build (Release)
+        run: |
+          flutter pub get
+          flutter build linux --release
+
+      # 5. Compress Binary Artifact
+      # Creates pied-linux-x64.tar.gz from the build output
+      - name: Compress Release Bundle
+        run: |
+          cd build/linux/x64/release/bundle
+          tar -czf ../../../../../pied-linux-x64.tar.gz .
+          echo "Binary tarball created."
+
+      # 6. Setup Flatpak Environment
+      - name: Setup Flatpak
+        run: |
+          sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          # Install the Runtimes defined in your yaml
+          sudo flatpak install -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+
+      # 7. Generate Local Flatpak Manifest
+      - name: Create Local Flatpak Manifest
+        run: |
+          cat <<EOF > com.mikeasoft.pied.local.yaml
+          app-id: com.mikeasoft.pied
+          runtime: org.freedesktop.Platform
+          runtime-version: "24.08"
+          sdk: org.freedesktop.Sdk
+          command: pied
+          separate-locales: false
+          finish-args:
+            - --share=ipc
+            - --socket=fallback-x11
+            - --socket=wayland
+            - --device=dri
+            - --socket=pulseaudio
+            - --share=network
+            - --filesystem=home
+            - --talk-name=org.freedesktop.Flatpak
+          modules:
+            - name: Pied
+              buildsystem: simple
+              only-arches:
+                - x86_64
+              build-commands:
+                # Create directories
+                - mkdir -p /app/lib/pied
+                - mkdir -p /app/bin
+                - mkdir -p /app/share/applications
+                - mkdir -p /app/share/icons/hicolor/512x512/apps
+                - mkdir -p /app/share/metainfo
+                # Copy build artifacts
+                - cp -r * /app/lib/pied/
+                - ln -s /app/lib/pied/pied /app/bin/pied
+                # Install integration files
+                - install -m644 com.mikeasoft.pied.desktop /app/share/applications/
+                - install -m644 com.mikeasoft.pied.png /app/share/icons/hicolor/512x512/apps/
+                - install -m644 com.mikeasoft.pied.metainfo.xml /app/share/metainfo/
+              sources:
+                # Point to the artifacts we just built in step 4
+                - type: dir
+                  path: build/linux/x64/release/bundle
+                - type: file
+                  path: com.mikeasoft.pied.png
+                - type: file
+                  path: com.mikeasoft.pied.desktop
+                - type: file
+                  path: com.mikeasoft.pied.metainfo.xml
+          EOF
+
+      # 8. Build Flatpak
+      # --disable-rofiles-fuse because in case we don't have FUSE permissions
+      - name: Build Flatpak
+        run: |
+          flatpak-builder --user --disable-rofiles-fuse --install --force-clean build-dir com.mikeasoft.pied.local.yaml
+
+      # 9. Bundle Flatpak
+      # Exports the installed flatpak into a single file for distribution
+      - name: Create Flatpak Bundle
+        run: |
+          flatpak build-bundle ~/.local/share/flatpak/repo pied.flatpak com.mikeasoft.pied
+
+      # 10. Upload Results
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pied-release-builds
+          path: |
+            pied-linux-x64.tar.gz
+            pied.flatpak
