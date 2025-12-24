@@ -1,4 +1,4 @@
-name: Build Pied (Linux & Flatpak)
+name: Build Pied
 
 on:
   push:
